@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AutoPresence — Live GPS Attendance</title>
+    <link rel="stylesheet" href="styles.css" />
+</head>
+
+<body>
+    <div class="container">
+        <header class="header">
+            <div>
+                <h1>AutoPresence</h1>
+                <p class="subtitle">Firebase Live Geofencing & Instant Alert System</p>
+            </div>
+            <div class="header-actions">
+                <button id="themeToggleBtn" class="btn btn-outline btn-sm" aria-label="Toggle theme">☀️ Light
+                    Mode</button>
+            </div>
+        </header>
+
+        <!-- Mode Switcher -->
+        <div class="btn-group">
+            <button id="showStudentBtn" class="btn btn-primary">Student Mode</button>
+            <button id="showTeacherBtn" class="btn btn-outline">Teacher Dashboard & Alerts</button>
+        </div>
+
+        <!-- STUDENT PANEL -->
+        <section id="studentPanel" class="card action-panel">
+            <h2>Student Live Check-In</h2>
+            <div class="input-group">
+                <input type="text" id="studentName" placeholder="Your Full Name" />
+                <input type="text" id="studentRoll" placeholder="Email" />
+            </div>
+            <div class="btn-group">
+                <button id="startTrackingBtn" class="btn btn-primary">Start GPS Attendance</button>
+                <button id="stopTrackingBtn" class="btn btn-secondary" disabled>Stop Tracking</button>
+            </div>
+            <div id="liveStatusBox" class="status-box">
+                Status: <strong>Not Started</strong>
+            </div>
+        </section>
+
+        <!-- TEACHER PANEL (Protected by Google Sign-In) -->
+        <section id="teacherPanel" class="card action-panel" style="display:none;">
+            <!-- Live Red Alert Banner -->
+            <div id="teacherAlertBanner" class="alert-banner" style="display:none;">
+                <div>
+                    <strong id="alertBannerText">Alert!</strong>
+                </div>
+                <button id="dismissAlertBtn" class="btn btn-sm">Dismiss</button>
+            </div>
+
+            <div class="section-row">
+                <div>
+                    <h2>Teacher Classroom Geofence</h2>
+                    <p id="teacherProfileInfo" class="subtitle">Checking teacher session...</p>
+                </div>
+                <button id="signOutBtn" class="btn btn-outline btn-sm">Sign Out</button>
+            </div>
+
+            <div class="input-group">
+                <select id="radiusSelect">
+                    <option value="30">30 Meters Range</option>
+                    <option value="40">40 Meters Range</option>
+                    <option value="50" selected>50 Meters Range</option>
+                </select>
+                <button id="setClassLocationBtn" class="btn btn-primary">Lock Current GPS as Classroom</button>
+            </div>
+
+            <p id="classCoordsInfo" class="subtitle">Fetching saved classroom location...</p>
+
+            <hr class="divider" />
+            <h3>Live Student Status (Real-Time)</h3>
+            <div class="table-wrapper">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Student</th>
+                            <th>Distance</th>
+                            <th>Status</th>
+                            <th>Last Update</th>
+                        </tr>
+                    </thead>
+                    <tbody id="liveLogsBody">
+                        <tr>
+                            <td colspan="4" class="empty-row">Waiting for student check-ins...</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+
+            <hr class="divider" />
+            <div class="section-row">
+                <h3>Leave Alert History</h3>
+                <button id="clearAlertsBtn" class="btn btn-outline btn-sm">Clear Alerts</button>
+            </div>
+            <ul id="alertHistoryList" class="alert-list">
+                <li class="empty-row">No leave alerts yet.</li>
+            </ul>
+        </section>
+    </div>
+
+    <script type="module" src="script.js"></script>
+</body>
+
+</html>
