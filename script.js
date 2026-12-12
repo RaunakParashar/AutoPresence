@@ -22,10 +22,12 @@ import { firebaseConfig } from "./firebase.js";
 // ==========================================
 const CONFIG = {
   WEB3FORMS_KEY: "58fb479f-fec0-4fbf-b9d3-96b208786833",
-  SYNC_INTERVAL_MS: 15000, // Sync to Firestore every 15s (saves ~90% writes)
-  MIN_DISTANCE_DELTA_M: 3, // Or sync immediately if moved >= 3 meters
-  MAX_GPS_ACCURACY_M: 80, // Ignore noisy cell-tower GPS spikes > 80m
-  OUTSIDE_STREAK_REQUIRED: 2, // Require 2 consecutive outside pings before alert
+  SYNC_INTERVAL_MS: 15000, // Firestore sync every 15s
+  MIN_DISTANCE_DELTA_M: 3, // Or sync immediately if moved >= 3m
+  MAX_GPS_ACCURACY_M: 50, // Reject rough Wi-Fi/IP locations (> 50m error)
+  LOCK_CALIBRATION_MS: 6000, // Sample GPS for 6s to get sharpest classroom lock
+  TARGET_LOCK_ACCURACY_M: 15, // Stop sampling early if accuracy <= 15m
+  OUTSIDE_STREAK_REQUIRED: 2, // 2 consecutive outside readings before alert
   GPS_TIMEOUT_MS: 15000,
   THEME_STORAGE_KEY: "autopresence-theme",
 };
@@ -45,6 +47,7 @@ const state = {
   wasInsideClass: false,
   alertLogged: false,
   outsideStreak: 0,
+  recentCoords: [], // Sliding window for smoothing indoor GPS jitter
   activeStudentDocId: null,
   lastSyncTime: 0,
   lastSyncedStatus: null,
@@ -123,6 +126,51 @@ function getDistanceMeters(lat1, lon1, lat2, lon2) {
   return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
 }
 
+// Sample multiple GPS pings and return the most accurate coordinate
+function getBestGpsFix(onProgress) {
+  return new Promise((resolve, reject) => {
+    let bestPos = null;
+    let lastError = null;
+    let settled = false;
+
+    const finish = (watchId, timerId) => {
+      if (settled) return;
+      settled = true;
+      navigator.geolocation.clearWatch(watchId);
+      clearTimeout(timerId);
+      if (bestPos) resolve(bestPos);
+      else reject(lastError || new Error("Unable to get accurate GPS fix."));
+    };
+
+    const watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        if (!bestPos || pos.coords.accuracy < bestPos.coords.accuracy) {
+          bestPos = pos;
+        }
+        onProgress?.(Math.round(bestPos.coords.accuracy));
+
+        // Stop early if we already locked a very sharp GPS signal
+        if (bestPos.coords.accuracy <= CONFIG.TARGET_LOCK_ACCURACY_M) {
+          finish(watchId, timerId);
+        }
+      },
+      (err) => {
+        lastError = err;
+        if (err.code === 1) {
+          // Permission denied -> fail immediately
+          finish(watchId, timerId);
+        }
+      },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: CONFIG.GPS_TIMEOUT_MS }
+    );
+
+    const timerId = setTimeout(
+      () => finish(watchId, timerId),
+      CONFIG.LOCK_CALIBRATION_MS
+    );
+  });
+}
+
 function playAlertBeep() {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -137,7 +185,7 @@ function playAlertBeep() {
     gain.connect(ctx.destination);
     osc.start();
     osc.stop(ctx.currentTime + 0.35);
-    osc.onended = () => ctx.close(); // Prevent AudioContext memory leak
+    osc.onended = () => ctx.close();
   } catch {
     // Ignore autoplay restriction before user interaction
   }
@@ -225,10 +273,13 @@ onSnapshot(
     if (!dom.classCoordsInfo) return;
     if (snapshot.exists()) {
       state.classroomData = snapshot.data();
-      const setBy = state.classroomData.teacherEmail
-        ? ` • Set by ${state.classroomData.teacherEmail}`
+      const accTag = state.classroomData.accuracy
+        ? ` • ±${state.classroomData.accuracy}m`
         : "";
-      dom.classCoordsInfo.textContent = `Active Classroom: ${state.classroomData.lat.toFixed(5)}, ${state.classroomData.lng.toFixed(5)} (Radius: ${state.classroomData.radius}m)${setBy}`;
+      const setBy = state.classroomData.teacherEmail
+        ? ` • By ${state.classroomData.teacherEmail}`
+        : "";
+      dom.classCoordsInfo.textContent = `Active Classroom: ${state.classroomData.lat.toFixed(5)}, ${state.classroomData.lng.toFixed(5)} (Radius: ${state.classroomData.radius}m${accTag})${setBy}`;
     } else {
       state.classroomData = null;
       dom.classCoordsInfo.textContent = "No classroom GPS locked yet.";
@@ -241,7 +292,7 @@ onSnapshot(
   }
 );
 
-dom.setClassLocationBtn?.addEventListener("click", () => {
+dom.setClassLocationBtn?.addEventListener("click", async () => {
   if (!state.currentTeacher) {
     window.location.href = "login.html";
     return;
@@ -253,34 +304,40 @@ dom.setClassLocationBtn?.addEventListener("click", () => {
 
   const radius = Number(dom.radiusSelect?.value) || 20;
   dom.setClassLocationBtn.disabled = true;
-  dom.setClassLocationBtn.textContent = "Locking GPS...";
+  dom.setClassLocationBtn.textContent = "Calibrating GPS (6s)...";
 
-  navigator.geolocation.getCurrentPosition(
-    async (pos) => {
-      try {
-        await setDoc(doc(db, "settings", "classroom"), {
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          radius,
-          teacherEmail: state.currentTeacher.email,
-          teacherName: state.currentTeacher.displayName || "Teacher",
-          updatedAt: serverTimestamp(),
-        });
-        alert(`Classroom location locked! Range: ${radius}m`);
-      } catch (err) {
-        alert("Firebase Error: " + err.message);
-      } finally {
-        dom.setClassLocationBtn.disabled = false;
-        dom.setClassLocationBtn.textContent = "Lock Current GPS as Classroom";
-      }
-    },
-    (err) => {
-      alert("GPS Error: " + err.message);
-      dom.setClassLocationBtn.disabled = false;
-      dom.setClassLocationBtn.textContent = "Lock Current GPS as Classroom";
-    },
-    { enableHighAccuracy: true, maximumAge: 0, timeout: CONFIG.GPS_TIMEOUT_MS }
-  );
+  try {
+    const pos = await getBestGpsFix((bestAcc) => {
+      dom.setClassLocationBtn.textContent = `Calibrating (±${bestAcc}m)...`;
+    });
+
+    const accuracy = Math.round(pos.coords.accuracy);
+
+    // Warn if teacher is on a laptop/Wi-Fi with poor accuracy
+    if (accuracy > CONFIG.MAX_GPS_ACCURACY_M) {
+      const proceed = confirm(
+        `⚠️ Warning: Current location accuracy is poor (±${accuracy}m) — likely because you are on a laptop or indoors.\n\nFor exact classroom GPS, lock from a mobile phone.\n\nDo you still want to save this location?`
+      );
+      if (!proceed) return;
+    }
+
+    await setDoc(doc(db, "settings", "classroom"), {
+      lat: pos.coords.latitude,
+      lng: pos.coords.longitude,
+      accuracy,
+      radius,
+      teacherEmail: state.currentTeacher.email,
+      teacherName: state.currentTeacher.displayName || "Teacher",
+      updatedAt: serverTimestamp(),
+    });
+
+    alert(`Classroom locked! Accuracy: ±${accuracy}m | Range: ${radius}m`);
+  } catch (err) {
+    alert("GPS / Firebase Error: " + err.message);
+  } finally {
+    dom.setClassLocationBtn.disabled = false;
+    dom.setClassLocationBtn.textContent = "Lock Current GPS as Classroom";
+  }
 });
 
 // ==========================================
@@ -289,14 +346,12 @@ dom.setClassLocationBtn?.addEventListener("click", () => {
 async function triggerLeaveAlert(studentName, rollId, distance) {
   const timeStr = formatTimeNow();
 
-  // 1. Log alert in Firestore
   await addDoc(collection(db, "alerts"), {
     message: `${studentName} (${rollId}) left the class (${distance}m away)`,
     time: timeStr,
     createdAt: Date.now(),
   });
 
-  // 2. Send Email via Web3Forms
   if (!CONFIG.WEB3FORMS_KEY || CONFIG.WEB3FORMS_KEY.startsWith("APNI_")) return;
 
   const recipients = [
@@ -344,6 +399,7 @@ function stopGpsWatcher(statusHtml) {
   state.wasInsideClass = false;
   state.alertLogged = false;
   state.outsideStreak = 0;
+  state.recentCoords = [];
   state.lastSyncTime = 0;
   state.lastSyncedStatus = null;
   state.lastSyncedDistance = null;
@@ -353,25 +409,43 @@ function stopGpsWatcher(statusHtml) {
   }
 }
 
-async function processAttendanceReading(name, rollId, distance, accuracy, gpsDetails) {
+async function processAttendanceReading(name, rollId, latitude, longitude, accuracy) {
   if (!state.classroomData) return;
 
-  // Ignore wild indoor cell-tower jumps
+  // Reject noisy laptop/Wi-Fi/cell-tower readings
   if (accuracy > CONFIG.MAX_GPS_ACCURACY_M) {
     if (dom.liveStatusBox) {
       dom.liveStatusBox.innerHTML = `
-        Status: <strong style="color:#f59e0b">Weak GPS Signal (±${accuracy}m)</strong>
-        <br><small style="color:var(--text-muted)">Waiting for accurate satellite lock...</small>
+        Status: <strong style="color:#f59e0b">Inaccurate Location (±${accuracy}m)</strong>
+        <br><small style="color:var(--text-muted)">Mobile phone use karein aur Precise Location ON rakhein.</small>
       `;
     }
     return;
   }
 
+  // Smooth out indoor GPS jumps using average of last 3 valid pings
+  state.recentCoords.push({ lat: latitude, lng: longitude });
+  if (state.recentCoords.length > 3) {
+    state.recentCoords.shift();
+  }
+
+  const avgLat =
+    state.recentCoords.reduce((sum, c) => sum + c.lat, 0) / state.recentCoords.length;
+  const avgLng =
+    state.recentCoords.reduce((sum, c) => sum + c.lng, 0) / state.recentCoords.length;
+
+  const distance = getDistanceMeters(
+    state.classroomData.lat,
+    state.classroomData.lng,
+    avgLat,
+    avgLng
+  );
+
   const isInside = distance <= state.classroomData.radius;
   const statusText = isInside ? "Present" : "Left Class";
   const statusColor = isInside ? "#16a34a" : "#ef4444";
+  const gpsDetails = `GPS: ${avgLat.toFixed(5)}, ${avgLng.toFixed(5)} (±${accuracy}m accuracy)`;
 
-  // Always update student's local screen immediately
   if (dom.liveStatusBox) {
     dom.liveStatusBox.innerHTML = `
       Status: <strong style="color:${statusColor}">${statusText}</strong> (${distance}m from class)
@@ -379,7 +453,6 @@ async function processAttendanceReading(name, rollId, distance, accuracy, gpsDet
     `;
   }
 
-  // Debounce leave-class detection
   let shouldTriggerAlert = false;
   if (isInside) {
     state.wasInsideClass = true;
@@ -395,7 +468,6 @@ async function processAttendanceReading(name, rollId, distance, accuracy, gpsDet
     }
   }
 
-  // Throttle Firestore writes unless status/distance changed significantly or interval elapsed
   const now = Date.now();
   const statusChanged = statusText !== state.lastSyncedStatus;
   const movedSignificantly =
@@ -458,35 +530,30 @@ dom.startTrackingBtn?.addEventListener("click", () => {
     return;
   }
 
-  stopGpsWatcher(); // Clear any lingering watcher first
+  stopGpsWatcher();
 
   dom.startTrackingBtn.disabled = true;
   if (dom.stopTrackingBtn) dom.stopTrackingBtn.disabled = false;
   if (dom.studentNameInput) dom.studentNameInput.disabled = true;
   if (dom.studentRollInput) dom.studentRollInput.disabled = true;
   if (dom.liveStatusBox) {
-    dom.liveStatusBox.innerHTML = `Status: <strong>Acquiring live GPS signal...</strong>`;
+    dom.liveStatusBox.innerHTML = `Status: <strong>Acquiring satellite GPS...</strong>`;
   }
 
   state.watchId = navigator.geolocation.watchPosition(
     async (pos) => {
       if (!state.classroomData) return;
-
       const { latitude, longitude, accuracy } = pos.coords;
-      const roundedAccuracy = Math.round(accuracy);
-      const distance = getDistanceMeters(
-        state.classroomData.lat,
-        state.classroomData.lng,
+      await processAttendanceReading(
+        name,
+        rollId,
         latitude,
-        longitude
+        longitude,
+        Math.round(accuracy)
       );
-
-      const gpsDetails = `Live GPS: ${latitude.toFixed(5)}, ${longitude.toFixed(5)} (±${roundedAccuracy}m accuracy)`;
-      await processAttendanceReading(name, rollId, distance, roundedAccuracy, gpsDetails);
     },
     (err) => {
       if (err.code === 3) {
-        // Temporary GPS timeout indoors -> keep watching
         if (dom.liveStatusBox) {
           dom.liveStatusBox.innerHTML = `<span style="color:#f59e0b">GPS signal delayed, retrying...</span>`;
         }
@@ -517,7 +584,6 @@ dom.stopTrackingBtn?.addEventListener("click", async () => {
   }
 });
 
-// Clean up GPS watcher if user closes browser tab
 window.addEventListener("pagehide", () => {
   if (state.watchId !== null) {
     navigator.geolocation.clearWatch(state.watchId);
@@ -538,7 +604,6 @@ onSnapshot(collection(db, "attendance"), (snapshot) => {
   const records = [];
   snapshot.forEach((docSnap) => records.push(docSnap.data()));
 
-  // Show "Left Class" students first so teacher spots them immediately
   records.sort((a, b) => {
     if (a.status === b.status) return String(a.name).localeCompare(String(b.name));
     if (a.status === "Left Class") return -1;
